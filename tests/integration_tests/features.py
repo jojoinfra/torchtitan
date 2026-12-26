@@ -58,7 +58,7 @@ from torchtitan.observability.metrics import TensorBoardLogger
 from torchtitan.observability.profiler import KinetoTraceProfiler
 from torchtitan.observability.sdc_replayer import SDCReplayer, SDCReplayMismatch
 from torchtitan.trainer import Trainer
-from torchtitan.training_engine import TrainingEngine
+from torchtitan.training_engine import StepCommit, TrainingEngine
 from torchtitan_recipes.tests import _set_spmd_typechecking
 from torchtitan_recipes.tests.models.deepseek_v3 import deepseek_v3_debugmodel
 from torchtitan_recipes.tests.models.llama3 import (
@@ -143,7 +143,7 @@ class SDCReplayMismatchTrainer(Trainer):
     def train_step(
         self,
         data_iterator: Iterator[TrainingMicrobatch],
-    ) -> None:
+    ) -> StepCommit | None:
         try:
             super().train_step(data_iterator)
         except SDCReplayMismatch as error:
@@ -157,7 +157,7 @@ class SDCReplayMismatchTrainer(Trainer):
             assert self.engine.sdc_replayer.steps_since_reset == 0
             logger.info("Detected expected %s", error)
             self.engine.num_completed_steps = error.step
-            return
+            return None
         raise AssertionError("Expected SDC replay to detect the injected mismatch.")
 
 

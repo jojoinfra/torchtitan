@@ -6,9 +6,8 @@
 
 """Regression tests for the TorchFT optimizer container's MoE load balancing.
 
-The container wraps the base optimizer step to run the quorum and to
-synchronize MoE load balancing across replicas, so one accepted step must
-synchronize the global expert counts exactly once.
+Only an accepted vote should run the load balancing hook. Retrying must
+discard the rejected attempt's expert counts.
 """
 
 import tempfile
@@ -27,7 +26,7 @@ from tests.unit_tests.cpu.components.optim.test_optimizer_param_groups import (
 )
 from torch.distributed.device_mesh import init_device_mesh
 
-from torchtitan.components.optim import AdamW, OptimizersContainer
+from torchtitan.components.optim import AdamW
 from torchtitan.experiments.torchft.optimizer import (
     TorchFTOptim,
     TorchFTOptimizersContainer,
@@ -54,19 +53,13 @@ def _run_torchft_moe_load_balancing_step(rank, store_path):
         }
         expected_global_counts = torch.tensor([[10, 20], [20, 10]])
         local_counts = torch.tensor(local_counts_by_rank[rank])
-        for layer, counts in zip(model.layers.values(), local_counts):
-            layer.feed_forward.router.tokens_per_expert_E.copy_(counts)
-
         config = TorchFTOptimizersContainer.Config(
             optimizers=[
                 AdamW.Config(pattern=r".*", fused=False, lr=0.1, weight_decay=0.0),
             ],
         )
-        # Wrap the base step first to expose hook re-entry through super().step().
-        OptimizersContainer(config, model_parts=[FakeMoEModel()])
-
         manager = Mock(spec=["start_quorum", "should_commit"])
-        manager.should_commit.return_value = True
+        manager.should_commit.side_effect = [False, True]
         container = config.build(model_parts=[model])
         container.configure_fault_tolerance(
             SimpleNamespace(manager=manager, use_async_quorum=True)
@@ -75,13 +68,22 @@ def _run_torchft_moe_load_balancing_step(rank, store_path):
             container, [model], FakeParallelismContext(loss_mesh=loss_mesh)
         )
 
-        container.zero_grad()
-        model.weight.grad = torch.ones_like(model.weight)
-        # Keep Gloo communication real; only observe collectives during this step.
+        def attempt():
+            container.zero_grad()
+            model.weight.grad = torch.ones_like(model.weight)
+            for layer, counts in zip(model.layers.values(), local_counts):
+                layer.feed_forward.router.tokens_per_expert_E.add_(counts)
+            container.step_with_quorum()
+
         with patch(
             "torch.distributed.all_reduce", wraps=dist.all_reduce
         ) as load_all_reduce:
-            container.step()
+            attempt()
+            load_all_reduce.assert_not_called()
+            torch.testing.assert_close(model.weight, torch.tensor([1.0]))
+            for layer in model.layers.values():
+                assert not layer.feed_forward.expert_bias_E.any()
+            attempt()
 
         # This is the regression: one accepted step must synchronize load once.
         load_all_reduce.assert_called_once()
@@ -109,8 +111,7 @@ def _run_torchft_moe_load_balancing_step(rank, store_path):
             torch.tensor([0, 0]),
         )
 
-        manager.start_quorum.assert_called_once_with()
-        manager.should_commit.assert_called_once_with()
+        assert manager.start_quorum.call_count == manager.should_commit.call_count == 2
         torch.testing.assert_close(model.weight, torch.tensor([0.9]))
     finally:
         dist.destroy_process_group()

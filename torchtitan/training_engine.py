@@ -72,6 +72,13 @@ if TYPE_CHECKING:
 logger = logging.getLogger(__name__)
 
 
+class StepCommit(NamedTuple):
+    """An applied optimizer update, numbered after any recovery."""
+
+    step: int
+    grad_norm: torch.Tensor
+
+
 class ForwardBackwardResult(NamedTuple):
     loss: torch.Tensor
     loss_metrics: list[list[dict[str, torch.Tensor]]]
@@ -300,6 +307,7 @@ class TrainingEngine(Configurable, torch.distributed.checkpoint.stateful.Statefu
     model_config: BaseModel.Config
     precision: PrecisionConfig
     output_dir: str
+    log_subfolder: str = ""
     loss_fn: Loss[Any]
     optim: Optim
     checkpointer: BaseCheckpointManager
@@ -980,8 +988,12 @@ class TrainingEngine(Configurable, torch.distributed.checkpoint.stateful.Statefu
         return self._pp_loss_sentinel_on_non_last_stage, loss_metrics
 
     @sl.log_trace_span("optim_step")
-    def optim_step(self) -> torch.Tensor:
-        """Run one optimization update and advance its eager state."""
+    def optim_step(self) -> StepCommit | None:
+        """Return the applied update, or None if the attempt was rejected.
+
+        A recovery may change num_completed_steps even on rejection. The next
+        attempt starts from that state. Unrecoverable errors propagate.
+        """
         current_step = self.num_completed_steps + 1
         if hasattr(self, "checkpointer"):
             self.checkpointer.maybe_wait_for_staging()
@@ -990,7 +1002,7 @@ class TrainingEngine(Configurable, torch.distributed.checkpoint.stateful.Statefu
             current_step=current_step,
         )
         self.num_completed_steps = current_step
-        return grad_norm
+        return StepCommit(current_step, grad_norm)
 
     def state_dict(self) -> dict[str, Any]:
         return {"step": self.num_completed_steps, "ntokens_seen": self.ntokens_seen}
@@ -1016,6 +1028,7 @@ class TrainingEngine(Configurable, torch.distributed.checkpoint.stateful.Statefu
         self.profiler = self.config.profiler.build(
             global_step=self.num_completed_steps,
             base_folder=self.output_dir,
+            leaf_folder=self.log_subfolder,
         )
         self.profiler.__enter__()
 

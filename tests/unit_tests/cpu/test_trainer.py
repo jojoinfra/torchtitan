@@ -38,6 +38,7 @@ from torchtitan.trainer import Trainer
 from torchtitan.training_engine import (
     ForwardBackwardResult,
     LossAndMetrics,
+    StepCommit,
     TrainingEngine,
 )
 
@@ -130,20 +131,16 @@ def _dict_microbatch(
     return _DictTrainingMicrobatch(input_dict, loss_kwargs)
 
 
-def _training_loop(trainer: TrainingEngine) -> SimpleNamespace:
-    if not hasattr(trainer, "optim_step"):
-        trainer.optim_step = lambda: TrainingEngine.optim_step(trainer)
-    if not hasattr(trainer.config, "model"):
-        trainer.config.model = SimpleNamespace(traverse=lambda _: iter(()))
-
-    return SimpleNamespace(
-        engine=trainer,
-        config=trainer.config,
-        gradient_accumulation_steps=trainer.gradient_accumulation_steps,
-        num_pp_microbatches=trainer.num_pp_microbatches,
-        metrics_processor=trainer.metrics_processor,
-        _local_num_flops_since_last_log=0,
-    )
+def _training_loop(engine: TrainingEngine) -> Trainer:
+    if not hasattr(engine, "optim_step"):
+        engine.optim_step = lambda: TrainingEngine.optim_step(engine)
+    trainer = object.__new__(Trainer)
+    trainer.engine = engine
+    trainer.config = engine.config
+    trainer.gradient_accumulation_steps = engine.gradient_accumulation_steps
+    trainer.num_pp_microbatches = engine.num_pp_microbatches
+    trainer.metrics_processor = engine.metrics_processor
+    return trainer
 
 
 def test_microbatch_generator_preserves_labels() -> None:
@@ -916,6 +913,51 @@ def test_initialize_optim_builds_component() -> None:
     )
 
 
+def test_recovery_without_commit_skips_step_side_effects() -> None:
+    """An attempt can recover to a later step without applying an update."""
+    trainer = object.__new__(Trainer)
+    engine = trainer.engine = MagicMock(
+        num_completed_steps=0, device=torch.device("cpu")
+    )
+    engine.parallelism_context.dp_enabled = False
+    engine.forward_backward.return_value = ForwardBackwardResult(
+        torch.tensor(1.0), [], 1
+    )
+    trainer.config = MagicMock()
+    trainer.config.training.steps = 6
+    trainer.config.comm.train_timeout_seconds = 30
+    trainer.config.training.num_tokens_per_microbatch_per_dp_rank = 1
+    trainer.dataloader = [_batch(), _batch()]
+    trainer.gradient_accumulation_steps = trainer.num_pp_microbatches = 1
+    trainer.metrics_processor = MagicMock(
+        num_commits_since_last_log=0, num_flops_since_last_log=0
+    )
+    trainer.metrics_processor.should_log.side_effect = lambda step: step == 1
+    trainer.validator = MagicMock()
+
+    def optim_step():
+        if engine.num_completed_steps == 0:
+            engine.num_completed_steps = 5
+            return None
+        engine.num_completed_steps += 1
+        return StepCommit(engine.num_completed_steps, torch.tensor(1.0))
+
+    engine.optim_step.side_effect = optim_step
+    with (
+        patch("torch.distributed.get_rank", return_value=1),
+        patch("torchtitan.trainer.dist_utils.set_pg_timeouts") as set_timeouts,
+    ):
+        trainer.train()
+
+    assert trainer.metrics_processor.num_commits_since_last_log == 1
+    assert trainer.metrics_processor.num_flops_since_last_log == 2
+    trainer.metrics_processor.log_async.assert_not_called()
+    engine.save_checkpoint.assert_called_once_with(last_step=True)
+    trainer.validator.validate.assert_called_once_with(engine.model_parts, 6)
+    engine.step_profiler.assert_called_once()
+    set_timeouts.assert_called_once()
+
+
 def test_optim_step_waits_for_checkpoint() -> None:
     events = []
     loss = torch.tensor(1.0)
@@ -938,9 +980,9 @@ def test_optim_step_waits_for_checkpoint() -> None:
         ),
     )
 
-    grad_norm = TrainingEngine.optim_step(engine)
+    commit = TrainingEngine.optim_step(engine)
 
-    torch.testing.assert_close(grad_norm, torch.tensor(2.0))
+    assert commit == StepCommit(3, torch.tensor(2.0))
     assert events == ["checkpoint", "optimization_3"]
     assert engine.num_completed_steps == 3
 
@@ -984,26 +1026,21 @@ def test_train_passes_failure_to_profiler_close(failure_kind: str) -> None:
         profiler=profiler,
     )
     engine.close_profiler = partial(TrainingEngine.close_profiler, engine)
-    trainer = cast(
-        Trainer,
-        SimpleNamespace(
-            config=SimpleNamespace(),
-            engine=engine,
-            dataloader=object(),
-            metrics_processor=MagicMock(),
-            microbatch_generator=MagicMock(return_value=iter(())),
-            should_continue_training=MagicMock(return_value=failure is not None),
-            train_step=MagicMock(side_effect=failure),
-        ),
-    )
+    trainer = object.__new__(Trainer)
+    trainer.config = SimpleNamespace()
+    trainer.engine = engine
+    trainer.dataloader = []
+    trainer.metrics_processor = MagicMock()
+    trainer.should_continue_training = MagicMock(return_value=failure is not None)
+    trainer.train_step = MagicMock(side_effect=failure)
 
     if failure is None:
         with patch("torchtitan.trainer.torch.distributed.get_rank", return_value=1):
-            Trainer.train(trainer)
+            trainer.train()
         memory_snapshot.close.assert_called_once_with(None)
     else:
         with pytest.raises(type(failure)) as excinfo:
-            Trainer.train(trainer)
+            trainer.train()
         assert excinfo.value is failure
         memory_snapshot.close.assert_called_once_with(failure)
 
@@ -1045,8 +1082,9 @@ def test_trainer_accumulates_reused_accelerator_graph_losses(
 
     metrics_processor = SimpleNamespace(
         should_log=MagicMock(return_value=True),
-        step_last_log=0,
-        reset=MagicMock(),
+        start_training_step=MagicMock(),
+        num_commits_since_last_log=0,
+        num_flops_since_last_log=0,
         log_async=MagicMock(),
         flush=MagicMock(),
     )
@@ -1095,7 +1133,8 @@ def test_trainer_accumulates_reused_accelerator_graph_losses(
         [_batch(loss_token_counts, routing_token_counts) for _ in range(3)]
     )
 
-    Trainer.train_step(_training_loop(trainer), data_iterator)
+    commit = _training_loop(trainer).train_step(data_iterator)
+    assert commit == StepCommit(1, torch.tensor(4.0))
 
     metrics_processor.log_async.assert_called_once()
     args, kwargs = metrics_processor.log_async.call_args
@@ -1109,25 +1148,20 @@ def test_trainer_accumulates_reused_accelerator_graph_losses(
     assert kwargs["trace_scalars"] == {
         "global_valid_tokens": loss_token_counts.reshape(-1)[0] * 3
     }
-    # The first step after loading starts a new metrics window.
-    metrics_processor.reset.assert_called_once()
     assert trainer.num_completed_steps == 1
 
     metrics_processor.should_log.return_value = False
     metrics_processor.log_async.reset_mock()
-    metrics_processor.reset.reset_mock()
-    Trainer.train_step(
-        _training_loop(trainer),
+    commit = _training_loop(trainer).train_step(
         data_iterator=iter(
             [_batch(loss_token_counts, routing_token_counts) for _ in range(3)]
         ),
     )
 
+    assert commit == StepCommit(2, torch.tensor(4.0))
     metrics_processor.log_async.assert_not_called()
     # The step emits the previous logged step after queuing its own work.
     metrics_processor.flush.assert_called()
-    # A step in the middle of a window does not start a new one.
-    metrics_processor.reset.assert_not_called()
     assert trainer.num_completed_steps == 2
 
 
@@ -1153,7 +1187,9 @@ class TestTrainStepLossMetricsUnderCP(DTensorTestBase):
         num_global_tokens = 8
         metrics_processor = SimpleNamespace(
             should_log=MagicMock(return_value=True),
-            step_last_log=1,
+            start_training_step=MagicMock(),
+            num_commits_since_last_log=0,
+            num_flops_since_last_log=0,
             log_async=MagicMock(),
             flush=MagicMock(),
         )
@@ -1176,15 +1212,14 @@ class TestTrainStepLossMetricsUnderCP(DTensorTestBase):
                     torch.tensor(local_loss_sum / num_global_tokens), [], 0
                 )
             ),
-            optim_step=MagicMock(return_value=torch.tensor(1.0)),
+            optim_step=MagicMock(return_value=StepCommit(1, torch.tensor(1.0))),
             metrics_processor=metrics_processor,
             num_completed_steps=0,
             ntokens_seen=0,
         )
 
         with patch("torchtitan.trainer.collect_aux_loss_metrics", return_value={}):
-            Trainer.train_step(
-                _training_loop(cast(TrainingEngine, engine)),
+            _training_loop(cast(TrainingEngine, engine)).train_step(
                 iter([_batch(loss_token_counts=torch.tensor(4))]),
             )
 

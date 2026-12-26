@@ -45,10 +45,12 @@ from torchtitan.models.common.config_utils import (
     make_routed_experts_config,
     make_router_config,
 )
+from torchtitan.models.common.forward_stats import discard_forward_stats
 from torchtitan.models.common.moe import (
     BatchWiseLoadBalanceLoss,
     MicrobatchWiseLoadBalanceLoss,
     MoE,
+    QuantileBalancer,
 )
 from torchtitan.models.gpt_oss import build_model_config as gpt_oss_build_model_config
 from torchtitan.models.qwen3 import build_model_config as qwen3_build_model_config
@@ -270,6 +272,21 @@ class TestMicrobatchWiseLoadBalanceLoss(_AuxLossTestCase):
 
 
 class TestBatchWiseLoadBalanceLoss(_AuxLossTestCase):
+    def test_rejection_discards_pending_stats_across_model_parts(self):
+        loss = BatchWiseLoadBalanceLoss.Config(coeff=_COEFF, num_experts=4).build()
+        balancer = QuantileBalancer.Config(num_experts=4, top_k=2, num_bins=8).build()
+        AuxLoss.group_acc[_BATCH_METRIC_KEY] = torch.tensor(3.0)
+        loss.instance_acc.fill_(1)
+        loss._cumulative_expert_counts_E.fill_(2)
+        balancer.required_bias_histogram_EB.fill_(4)
+
+        discard_forward_stats([loss, balancer])
+
+        self.assertEqual(loss.instance_acc.item(), 0)
+        self.assertFalse(loss._cumulative_expert_counts_E.any())
+        self.assertFalse(balancer.required_bias_histogram_EB.any())
+        self.assertEqual(AuxLoss.group_acc[_BATCH_METRIC_KEY].item(), 3.0)
+
     def test_rolling_value_and_gradient_match_reference(self):
         T, E, K = 8, 7, 2
         coeff = 0.125

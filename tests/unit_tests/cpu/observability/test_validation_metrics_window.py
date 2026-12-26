@@ -39,7 +39,6 @@ def test_validation_is_measured_on_its_own_window(monkeypatch) -> None:
     processor.ntokens_since_last_log = 5000
     processor.data_loading_times = [0.5, 0.5]
     processor._window_start = 50.0
-    processor.step_last_log = 8
 
     processor.reset()
     processor.ntokens_since_last_log += 800  # what the validator counts
@@ -49,7 +48,11 @@ def test_validation_is_measured_on_its_own_window(monkeypatch) -> None:
     assert logged["validation_metrics/throughput(tps)"] == 200
     assert processor.data_loading_times == []
     assert processor.device_memory_monitor.resets == 1
-    assert processor.step_last_log == 10
+    processor.start_training_step()
+    assert processor.ntokens_since_last_log == 0
+    assert processor.num_commits_since_last_log == 0
+    assert processor.num_flops_since_last_log == 0
+    assert processor.device_memory_monitor.resets == 2
 
 
 def test_async_log_uses_the_window_at_log_time(monkeypatch) -> None:
@@ -74,17 +77,19 @@ def test_async_log_uses_the_window_at_log_time(monkeypatch) -> None:
     processor.has_quantization = False
     processor.ntokens_since_last_log = 0
     processor.data_loading_times = []
-    processor.step_last_log = 0
+    processor._window_start = None
     processor._pending = None
 
-    processor.reset()
+    processor.start_training_step()
+    processor.num_commits_since_last_log = 2
     processor.ntokens_since_last_log += 800
+    processor.start_training_step()
     processor.data_loading_times.append(1.0)
     now[0] = 104.0
-    metrics.sl.set_step(1, relative_step=1)
+    metrics.sl.set_step(20, relative_step=2)
     # Under PP, ranks without the last stage log a (1,)-shaped loss.
     processor.log_async(
-        1,
+        20,
         torch.tensor([2.5]),
         torch.tensor([3.0]),
         torch.tensor(0.5),
@@ -95,8 +100,8 @@ def test_async_log_uses_the_window_at_log_time(monkeypatch) -> None:
     assert logged == {}
 
     # The next step starts a window and fetches its data before the flush.
-    metrics.sl.set_step(2, relative_step=2)
-    processor.reset()
+    metrics.sl.set_step(21, relative_step=3)
+    processor.start_training_step()
     processor.ntokens_since_last_log += 800
     now[0] = 110.0
     processor.flush()
@@ -107,5 +112,5 @@ def test_async_log_uses_the_window_at_log_time(monkeypatch) -> None:
     assert logged["loss_metrics/global_max_loss"] == 3.0
     assert logged["grad_norm"] == 0.5
     assert logged["n_tokens_seen"] == 800
-    assert processor.step_last_log == 1
-    assert traced == [({"global_valid_tokens": 800}, {"step": 1, "relative_step": 1})]
+    assert logged["time_metrics/end_to_end(s)"] == 2.0
+    assert traced == [({"global_valid_tokens": 800}, {"step": 20, "relative_step": 2})]

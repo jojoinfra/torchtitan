@@ -14,6 +14,23 @@ Alternatively, you can install TorchFT with `pip install torchft-nightly`.
 
 Training with a per-step quorum (without `fault_tolerance.semi_sync_method`) needs a TorchFT that recovers a replica group whose ranks are at different steps, which [meta-pytorch/torchft#416](https://github.com/meta-pytorch/torchft/pull/416) added: `torchft-nightly` 2026.12.10 or later, or a source build that includes it (TorchFT release 0.3.1 and earlier don't). With a per-step quorum, TorchTitan advances its step and learning rate only when TorchFT commits a step, and a replica group that heals takes them from the train state it recovers, so without that change a recovery that works on some ranks of a replica group only can leave its ranks at different steps.
 
+## Step commits
+
+With a per-step quorum, `step_with_quorum()` votes before calling the optimizer's
+`step()` so that only accepted updates run its hooks. The engine and trainer
+return `StepCommit(step, grad_norm)` on success and `None` on rejection.
+Only a commit advances the LR schedule, EMA, and profiler and triggers checks
+for logging, checkpointing, and validation. A retry keeps the time and work
+of the rejected attempt in the throughput window.
+
+For example, a replica at step 5 may recover step 22 during the vote.
+A rejection leaves it at 22. An acceptance commits step 23 and uses that
+step for EMA and logging, even though the attempt started with step 6.
+All replicas decide when to log from the committed global step. Each replica
+computes time per update from its own successful commits in the window.
+If it commits steps 6 and 23 with a rejected attempt in between, it divides
+the time of all three attempts by two.
+
 ## Configuring TorchTitan for Using TorchFT
 
 When using TorchFT with TorchTitan, you need to launch multiple replica groups, each of which is a separate TorchTitan instance. Each replica group is responsible for maintaining a copy of the model weights. In case of a failure, the other replica groups can continue training without losing weight information.

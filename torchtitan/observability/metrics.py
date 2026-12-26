@@ -147,7 +147,7 @@ class _PendingLog:
 
     step: int
     relative_step: int | None
-    num_steps: int
+    num_commits: int
     num_tokens: int
     data_loading_times: list[float]
     device_mem_stats: DeviceMemStats
@@ -464,8 +464,7 @@ class MetricsProcessor(Configurable):
             execution component that owns the device.
         dump_folder (str): Base folder for log output.
         pp_schedule (str): Pipeline parallel schedule name.
-        ft_enable (bool): Whether fault tolerance is enabled.
-        ft_replica_id (int): Fault tolerance replica ID.
+        leaf_folder (str): Optional subfolder under the timestamped log directory.
         config_dict (dict | None): Full job config dict for logging.
         tag (str | None): Prefix for metric names. Defaults to None.
     """
@@ -505,7 +504,8 @@ class MetricsProcessor(Configurable):
     gpu_peak_flops: float | None
     ntokens_since_last_log: int
     data_loading_times: list[float]
-    step_last_log: int | None
+    num_commits_since_last_log: int
+    num_flops_since_last_log: int
 
     has_quantization: bool
     optimizers: OptimizersContainer | None
@@ -519,8 +519,7 @@ class MetricsProcessor(Configurable):
         device_memory_monitor: DeviceMemoryMonitor,
         dump_folder: str = "./outputs",
         pp_schedule: str = "1F1B",
-        ft_enable: bool = False,
-        ft_replica_id: int = 0,
+        leaf_folder: str = "",
         config_dict: dict[str, Any] | None = None,
         tag: str | None = None,
         has_quantization: bool = False,
@@ -536,8 +535,8 @@ class MetricsProcessor(Configurable):
                 config.save_tb_folder,
                 datetime.now().strftime("%Y%m%d-%H%M"),
             )
-            if ft_enable:
-                log_dir = os.path.join(log_dir, f"replica_{ft_replica_id}")
+            if leaf_folder:
+                log_dir = os.path.join(log_dir, leaf_folder)
             if config.save_for_all_ranks:
                 log_dir = os.path.join(log_dir, f"rank_{rank}")
             for logger_config in config.loggers:
@@ -559,12 +558,11 @@ class MetricsProcessor(Configurable):
         self.gpu_peak_flops = utils.get_peak_flops(
             self.device_memory_monitor.device_name
         )
-        # Tokens, data-loading times and the timer cover the window since the
-        # last reset(), not only since the last log.
         self.ntokens_since_last_log = 0
+        self.num_commits_since_last_log = 0
+        self.num_flops_since_last_log = 0
         self.data_loading_times = []
-        self._window_start = _record_time()
-        self.step_last_log = None
+        self._window_start: torch.Event | float | None = None
         self._pending: _PendingLog | None = None
         self.device_memory_monitor.reset_peak_stats()
 
@@ -574,9 +572,13 @@ class MetricsProcessor(Configurable):
         self.optimizers = None
         self.model_parts = None
 
+    def start_training_step(self) -> None:
+        # Start after loading, checkpointing or validation. Retries keep the
+        # window open even when no update has committed yet.
+        if self._window_start is None:
+            self.reset()
+
     def should_log(self, step: int) -> bool:
-        if self.step_last_log is None:
-            self.step_last_log = step - 1
         return step == 1 or step % self.config.log_freq == 0
 
     def log_async(
@@ -613,11 +615,11 @@ class MetricsProcessor(Configurable):
             "num_flops": num_flops,
             **(extra_metrics or {}),
         }
-        assert self.step_last_log is not None
+        assert self._window_start is not None and self.num_commits_since_last_log > 0
         self._pending = _PendingLog(
             step=step,
             relative_step=sl.get_relative_step(),
-            num_steps=step - self.step_last_log,
+            num_commits=self.num_commits_since_last_log,
             num_tokens=self.ntokens_since_last_log,
             data_loading_times=list(self.data_loading_times),
             device_mem_stats=self.device_memory_monitor.get_peak_stats(),
@@ -629,7 +631,7 @@ class MetricsProcessor(Configurable):
             # Recorded after the copies on the same stream.
             window_end=_record_time(),
         )
-        self.step_last_log = step
+        self._window_start = None
 
     def flush(self) -> None:
         """Emit the metrics queued by ``log_async``, if any."""
@@ -662,7 +664,7 @@ class MetricsProcessor(Configurable):
         mfu = performance.get("mfu_percent")
 
         data_loading_times = pending.data_loading_times
-        time_end_to_end = time_delta / pending.num_steps
+        time_end_to_end = time_delta / pending.num_commits
         time_data_loading = sum(data_loading_times) / len(data_loading_times)
         time_data_loading_pct = 100 * sum(data_loading_times) / time_delta
 
@@ -712,6 +714,8 @@ class MetricsProcessor(Configurable):
         validation, and validators call it before validating, so neither window
         includes the other or a checkpoint saved at that step.
         """
+        self.num_commits_since_last_log = 0
+        self.num_flops_since_last_log = 0
         self.ntokens_since_last_log = 0
         self.data_loading_times.clear()
         self._window_start = _record_time()
@@ -720,6 +724,7 @@ class MetricsProcessor(Configurable):
     def log_validation(
         self, loss: float, step: int, extra_metrics: dict[str, Any] | None = None
     ):
+        assert self._window_start is not None
         time_delta = _elapsed_seconds(self._window_start, _record_time())
 
         device_mem_stats = self.device_memory_monitor.get_peak_stats()
@@ -753,7 +758,7 @@ class MetricsProcessor(Configurable):
             f"{color.blue}tps: {round(tps):,}{color.reset}"
         )
 
-        self.step_last_log = step
+        self._window_start = None
 
     def close(self):
         for metric_logger in self.loggers:

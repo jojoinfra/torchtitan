@@ -28,6 +28,7 @@ from torchtitan.models.common.moe import (
     QuantileBalancedTopKRouter,
     register_moe_load_balancing_hook,
     register_moe_quantile_balancing_hook,
+    TokenChoiceTopKRouter,
 )
 
 
@@ -58,9 +59,9 @@ class SimpleModel(nn.Module):
         return self.output(x)
 
 
-class FakeRouter(nn.Module):
+class FakeRouter(TokenChoiceTopKRouter):
     def __init__(self, tokens):
-        super().__init__()
+        nn.Module.__init__(self)
         self.register_buffer("tokens_per_expert_E", torch.tensor(tokens))
 
 

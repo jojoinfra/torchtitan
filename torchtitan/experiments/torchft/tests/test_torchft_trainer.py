@@ -10,7 +10,7 @@ from functools import partial
 from importlib import import_module
 from types import SimpleNamespace
 from typing import Any, cast
-from unittest.mock import call, MagicMock, Mock, patch, PropertyMock
+from unittest.mock import call, MagicMock, Mock, patch
 
 import pytest
 import torch
@@ -23,6 +23,7 @@ from torchtitan.config import override
 from torchtitan.config.parallelism import ParallelismConfig
 from torchtitan.config.transform import LoRATransform
 from torchtitan.distributed import DistributedTopology, ParallelismContext
+from torchtitan.experiments.torchft.manager import TorchFTManager
 from torchtitan.experiments.torchft.optimizer import (
     TorchFTOptim,
     TorchFTOptimizersContainer,
@@ -33,8 +34,8 @@ from torchtitan.models.llama3 import build_model_config
 from torchtitan.models.muse_glimmer import (
     build_model_config as build_muse_glimmer_config,
 )
-from torchtitan.observability.metrics import MetricsProcessor
-from torchtitan.training_engine import ForwardBackwardResult, TrainingEngine
+from torchtitan.observability.metrics import MetricsProcessor, TensorBoardLogger
+from torchtitan.training_engine import ForwardBackwardResult, StepCommit, TrainingEngine
 
 
 def test_decoder_accepts_wrapped_transformer_blocks() -> None:
@@ -141,14 +142,21 @@ def test_ft_applies_ffn_lora_override_before_model_build(monkeypatch):
     )
     monkeypatch.setattr(type(config.model), "build", build_model)
 
-    with pytest.raises(ModelBuildReachedError):
+    with (
+        patch.object(ft.FaultTolerantTrainingEngine, "close") as close,
+        pytest.raises(ModelBuildReachedError),
+    ):
         ft.FaultTolerantTrainer(config)
+    close.assert_called_once()
 
     assert hasattr(built_ffns[0].w13, "lora_a"), "FT ignored the FFN LoRA override"
 
 
-def test_ft_accepts_validation_with_training_accelerator_graphs():
-    parallelism = ParallelismConfig()
+@pytest.mark.parametrize("pp_degree, training_graphs", [(1, True), (2, False)])
+def test_ft_initializes_replica_data_and_eager_validation(pp_degree, training_graphs):
+    parallelism = ParallelismConfig(
+        pipeline_parallel_degree=pp_degree, num_pp_microbatches=2
+    )
     config = ft.FaultTolerantTrainer.Config(
         model=build_muse_glimmer_config(
             "debugmodel", seq_len=2048, attn_backend="flex", parallelism=parallelism
@@ -156,25 +164,70 @@ def test_ft_accepts_validation_with_training_accelerator_graphs():
         tokenizer=None,
         loss=CrossEntropyLoss.Config(),
         parallelism=parallelism,
-    )
-    config.validator = Validator.Config(steps=1)
-    config.training.disable_accelerator_graphs = False
-    config.__post_init__()
-
-
-def test_ft_accepts_eager_validation():
-    parallelism = ParallelismConfig(pipeline_parallel_degree=2)
-    config = ft.FaultTolerantTrainer.Config(
-        model=build_muse_glimmer_config(
-            "debugmodel", seq_len=2048, attn_backend="flex", parallelism=parallelism
+        fault_tolerance=ft.FaultTolerance(
+            enable=True, group_size=3, replica_id=1, semi_sync_method="diloco"
         ),
-        tokenizer=None,
-        loss=CrossEntropyLoss.Config(),
-        parallelism=parallelism,
+        validator=Validator.Config(steps=1),
+        metrics=MetricsProcessor.Config(loggers=[TensorBoardLogger.Config()]),
     )
-    config.training.disable_accelerator_graphs = True
-    config.validator = Validator.Config(steps=1)
-    config.__post_init__()
+    config.training.disable_accelerator_graphs = not training_graphs
+    tokens = config.training.num_tokens_per_microbatch_per_dp_rank
+    # Two local DP ranks on each of three replicas, accumulating two iterations.
+    config.training.num_tokens_per_train_step = tokens * pp_degree * 6 * 2
+
+    def initialize_runtime(engine):
+        manager = engine.ft_manager = object.__new__(TorchFTManager)
+        manager._manager = Mock()
+        manager.use_async_quorum = False
+        manager.group_size = engine.fault_tolerance.group_size
+        manager.replica_id = engine.fault_tolerance.replica_id
+        engine.device = torch.device("cpu")
+        engine.device_memory_monitor = Mock(device_name="cpu")
+        engine.parallelism_context = Mock(
+            dp_enabled=True,
+            pp_enabled=pp_degree > 1,
+            fsdp_enabled=False,
+            pp=pp_degree,
+            world_size=2 * pp_degree,
+        )
+        mesh = engine.parallelism_context.get_mesh.return_value
+        mesh.size.return_value = 2
+        mesh.get_local_rank.return_value = 1
+
+    def initialize(engine, **kwargs):
+        engine.optim = Mock()
+        engine.model_parts = []
+        engine.model_device_mem_stats = Mock(max_reserved_gib=0, max_reserved_pct=0)
+        engine._forward_backward_accelerator_graph_enabled = training_graphs
+        engine.loss_fn = Mock()
+        engine.pp_schedule = engine.pp_has_first_stage = engine.pp_has_last_stage = None
+
+    with (
+        patch.object(
+            ft.FaultTolerantTrainingEngine,
+            "_initialize_distributed_runtime",
+            initialize_runtime,
+        ),
+        patch.object(ft.FaultTolerantTrainingEngine, "initialize", initialize),
+        patch.object(torch.distributed, "get_process_group_ranks", return_value=[0, 1]),
+        patch.object(torch.distributed, "get_rank", return_value=2 * (pp_degree - 1)),
+        patch.object(type(config.dataloader), "build") as loader,
+        patch.object(TensorBoardLogger.Config, "build") as logger,
+        patch(
+            "torchtitan.components.validator.accelerator_graphs_supported",
+            return_value=True,
+        ),
+    ):
+        trainer = config.build()
+
+    data = loader.call_args.kwargs
+    assert data["dp_world_size"] == trainer.validator.dp_world_size == 6
+    assert data["dp_rank"] == trainer.validator.dp_rank == 3
+    assert data["dp_ranks"] is None
+    assert data["tokenizer"] is None
+    assert trainer.gradient_accumulation_steps == 2
+    assert not trainer.validator._accelerator_graph_enabled
+    assert logger.call_args.kwargs["log_dir"].endswith("/replica_1")
 
 
 def test_ft_rejects_accelerator_graphed_fsdp_gradient_accumulation(monkeypatch) -> None:
@@ -199,22 +252,14 @@ def test_ft_rejects_accelerator_graphed_fsdp_gradient_accumulation(monkeypatch) 
             pp_enabled=False,
             fsdp_enabled=True,
         ),
-        ft_manager=SimpleNamespace(get_dp_info=lambda degree, rank: (degree, rank)),
+        ft_manager=SimpleNamespace(
+            enabled=True, get_dp_info=lambda degree, rank: (degree, rank)
+        ),
         device_memory_monitor=SimpleNamespace(),
     )
 
     monkeypatch.setattr(
-        ft, "FaultTolerantTrainingEngine", lambda *args, **kwargs: engine
-    )
-    monkeypatch.setattr(
-        type(config.dataloader),
-        "build",
-        lambda self, **kwargs: SimpleNamespace(max_num_documents=None),
-    )
-    monkeypatch.setattr(
-        type(config.metrics),
-        "build",
-        lambda self, **kwargs: SimpleNamespace(color=""),
+        ft.FaultTolerantTrainer, "engine_cls", Mock(return_value=engine)
     )
     monkeypatch.setattr(ft, "accelerator_graphs_supported", lambda: True)
 
@@ -240,7 +285,6 @@ def test_ft_training_engine_rejects_optimizer_accelerator_graph() -> None:
             precision=MagicMock(),
             max_num_documents=None,
             output_dir="",
-            fault_tolerance=MagicMock(),
         )
 
     init.assert_not_called()
@@ -262,7 +306,11 @@ def test_ft_averages_logged_loss_and_flops_by_active_replica_count(
 ):
     dp_cp_enabled = dp_degree * cp_degree > 1
     loss_mesh = SimpleNamespace(size=lambda: dp_degree * cp_degree)
-    dp_mesh = SimpleNamespace(size=lambda: dp_degree) if dp_degree > 1 else None
+    dp_mesh = (
+        Mock(size=lambda: dp_degree, get_local_rank=lambda: 0)
+        if dp_degree > 1
+        else None
+    )
     ft_pg = Mock(size=lambda: 2) if use_ft_pg else None
     cp_mesh = SimpleNamespace()
     meshes = {"dp": dp_mesh, "cp": cp_mesh, "loss": loss_mesh}
@@ -282,39 +330,63 @@ def test_ft_averages_logged_loss_and_flops_by_active_replica_count(
             get_mesh=Mock(side_effect=meshes.__getitem__),
             get_optional_mesh=Mock(side_effect=meshes.__getitem__),
         ),
-        ft_manager=Mock(loss_sync_pg=ft_pg, group_size=4),
+        ft_manager=Mock(
+            enabled=True,
+            use_async_quorum=use_ft_pg,
+            loss_sync_pg=ft_pg,
+            group_size=4,
+            get_dp_info=Mock(return_value=(dp_degree * 4, 0)),
+        ),
+        device_memory_monitor=Mock(device_name="cpu"),
+        model_device_mem_stats=Mock(max_reserved_gib=0, max_reserved_pct=0),
+        model_parts=[],
+        has_quantization=False,
         optim=Mock(optimizers=optimizers, lr_schedulers=lr_schedulers),
         num_completed_steps=1,
         ntokens_seen=4,
         model_config=SimpleNamespace(mtp_layers=None),
-        forward_backward=Mock(
-            return_value=ForwardBackwardResult(torch.tensor(2.0), [], 400)
-        ),
     )
+
+    def forward_backward(**kwargs):
+        optimizers.zero_grad()
+        return ForwardBackwardResult(torch.tensor(2.0), [], 400)
 
     def optim_step():
-        engine.num_completed_steps += committed
-        engine.step_committed = committed
-        return torch.tensor(0.0)
+        if not committed:
+            return None
+        engine.num_completed_steps += 1
+        return StepCommit(engine.num_completed_steps, torch.tensor(0.0))
 
+    engine.forward_backward.side_effect = forward_backward
     engine.optim_step = Mock(side_effect=optim_step)
-    trainer = Mock(
-        spec=ft.FaultTolerantTrainer,
-        engine=engine,
-        metrics_processor=Mock(should_log=Mock(return_value=True)),
-        config=Mock(
-            dataloader=Mock(num_mtp_layers=0),
-            model=Mock(traverse=lambda _: iter((("aux_loss", Mock(), None, None),))),
+    optimizers.configure_fault_tolerance(engine.ft_manager)
+    config = Mock(
+        override=Mock(imports=[]),
+        validator=None,
+        training=Mock(
+            num_tokens_per_microbatch_per_dp_rank=4, num_tokens_per_train_step=-1
         ),
-        _local_num_flops_since_last_log=0,
-        gradient_accumulation_steps=1,
-        num_pp_microbatches=1,
     )
+    config.metrics.build.return_value.gpu_peak_flops = None
+    config.metrics.build.return_value.num_commits_since_last_log = 0
+    config.metrics.build.return_value.num_flops_since_last_log = 0
+    with (
+        patch.object(ft.FaultTolerantTrainer, "engine_cls", return_value=engine),
+        patch.object(
+            torch.distributed,
+            "get_process_group_ranks",
+            return_value=list(range(dp_degree)),
+        ),
+    ):
+        trainer = ft.FaultTolerantTrainer(config)
+
     # When enabled, the FT group has two active replicas, despite group_size=4.
     logged_sums = [
         torch.tensor(4.0),
         torch.tensor(8),
-        torch.tensor(400.0 * dp_degree * (2 if use_ft_pg else 1), dtype=torch.float64),
+        torch.tensor([400.0, 1.0], dtype=torch.float64)
+        * dp_degree
+        * (2 if use_ft_pg else 1),
     ]
 
     def dist_sum_tensor(value, mesh, *ft_pg):
@@ -329,7 +401,9 @@ def test_ft_averages_logged_loss_and_flops_by_active_replica_count(
     monkeypatch.setattr(
         ft.dist_utils, "dist_max_tensor", Mock(return_value=torch.tensor(2.0))
     )
-    monkeypatch.setattr(ft, "collect_aux_loss_metrics", Mock(return_value={}))
+    monkeypatch.setattr(
+        "torchtitan.trainer.collect_aux_loss_metrics", Mock(return_value={})
+    )
 
     microbatch = SimpleNamespace(
         labels=torch.arange(4),
@@ -340,16 +414,15 @@ def test_ft_averages_logged_loss_and_flops_by_active_replica_count(
             "padding_mask": torch.zeros(4, dtype=torch.bool),
         },
     )
-    # The previous step's ft_pg all-reduces must finish before zero_grad in
-    # forward_backward starts the next quorum.
+    # The previous log's reductions must finish before quorum reconfiguration.
     call_order = Mock()
     call_order.attach_mock(trainer.metrics_processor.flush, "flush")
-    call_order.attach_mock(engine.forward_backward, "forward_backward")
-    ft.FaultTolerantTrainer.train_step(trainer, iter([microbatch]))
-    assert [name for name, _, _ in call_order.mock_calls] == [
-        "flush",
-        "forward_backward",
-    ]
+    call_order.attach_mock(engine.ft_manager.manager.start_quorum, "start_quorum")
+    trainer.train_step(iter([microbatch]))
+    if use_ft_pg:
+        assert call_order.mock_calls[:2] == [call.flush(), call.start_quorum()]
+    else:
+        assert call_order.mock_calls == [call.flush()]
 
     engine.forward_backward.assert_called_once()
     forward_backward_args = engine.forward_backward.call_args.kwargs
@@ -373,7 +446,9 @@ def test_ft_averages_logged_loss_and_flops_by_active_replica_count(
     step, logged_loss, *_ = trainer.metrics_processor.log_async.call_args.args
     assert step == 2
     assert logged_loss == (4.0 if dp_cp_enabled and not use_ft_pg else 2.0)
-    assert trainer.metrics_processor.log_async.call_args.kwargs["num_flops"] == 400
+    logged = trainer.metrics_processor.log_async.call_args.kwargs
+    assert logged["num_flops"] == 400
+    assert logged["trace_scalars"]["global_valid_tokens"] == 4 * dp_degree
     reduces_flops = dp_cp_enabled and (dp_degree > 1 or use_ft_pg)
     logged_sum_calls = [
         call.args
@@ -523,18 +598,14 @@ def _replica_group_logs(
         ),
     )
 
-    # The real TorchFTOptim.step, with an update that only steps the
-    # optimizers (the vote is in the container's step).
+    # Exercise the real vote and update without computing gradients.
     def run_update(loss):
-        optimizers.step()
+        optimizers.step_with_quorum()
         return torch.tensor(0.0)
 
     engine.optim._run_update = run_update
     engine.optim.step = partial(TorchFTOptim.step, engine.optim)
     engine.optim_step = lambda: ft.FaultTolerantTrainingEngine.optim_step(engine)
-    type(engine).step_committed = PropertyMock(
-        side_effect=lambda: optimizers.step_committed
-    )
     engine.sdc_replayer = None
     manager.load_train_state = _train_state_loader(engine, lr_schedulers)
     if loaded_step is not None:
@@ -548,44 +619,32 @@ def _replica_group_logs(
             )
             for group in optimizers.optimizers[0].param_groups:
                 group["lr"] = _CHECKPOINT_LR
-    log_freq = 10
-    metrics_processor = SimpleNamespace(
-        step_last_log=None, config=SimpleNamespace(log_freq=log_freq), flush=Mock()
+    metrics_processor = MetricsProcessor.Config(log_freq=10).build(
+        parallelism_context=engine.parallelism_context,
+        device_memory_monitor=Mock(device_name="cpu"),
     )
-    metrics_processor.should_log = lambda step: MetricsProcessor.should_log(
-        metrics_processor, step
-    )
+    metrics_processor.flush = Mock()
+    metrics_processor.log_async = Mock(wraps=metrics_processor.log_async)
+    metrics_processor.reset = Mock(wraps=metrics_processor.reset)
     reduced = []
-    # The attempts that start a new metrics window.
     resets = []
-    metrics_processor.reset = Mock(side_effect=lambda: resets.append(len(reduced)))
-    # MetricsProcessor.log_async divides the time since the last log by this.
     end_to_end_divisors = []
-
-    def log(step, *args, **kwargs):
-        end_to_end_divisors.append(step - metrics_processor.step_last_log)
-        metrics_processor.step_last_log = step
-
-    metrics_processor.log_async = Mock(side_effect=log)
-    trainer = Mock(
-        spec=ft.FaultTolerantTrainer,
-        engine=engine,
-        metrics_processor=metrics_processor,
-        config=Mock(
-            dataloader=Mock(num_mtp_layers=0),
-            model=Mock(traverse=lambda _: iter((("aux_loss", Mock(), None, None),))),
-        ),
-        _local_num_flops_since_last_log=0,
-        gradient_accumulation_steps=1,
-        num_pp_microbatches=1,
-    )
+    trainer = object.__new__(ft.FaultTolerantTrainer)
+    trainer.engine = engine
+    trainer.metrics_processor = metrics_processor
+    trainer.metrics_pg = ft_pg
+    trainer.gradient_accumulation_steps = trainer.num_pp_microbatches = 1
     # A new tensor per call: the trainer divides the results in place.
-    dist_sum = Mock(side_effect=lambda *args: torch.tensor(6.0))
+    dist_sum = Mock(
+        side_effect=lambda value, *args: value * 3 if value.ndim else torch.tensor(6.0)
+    )
     monkeypatch.setattr(ft.dist_utils, "dist_sum_tensor", dist_sum)
     monkeypatch.setattr(
         ft.dist_utils, "dist_max_tensor", Mock(return_value=torch.tensor(2.0))
     )
-    monkeypatch.setattr(ft, "collect_aux_loss_metrics", Mock(return_value={}))
+    monkeypatch.setattr(
+        "torchtitan.trainer.collect_aux_loss_metrics", Mock(return_value={})
+    )
     microbatch = SimpleNamespace(
         labels=torch.arange(4),
         loss_token_counts=torch.tensor(4),
@@ -600,7 +659,14 @@ def _replica_group_logs(
         if attempt == recover_attempt:
             manager.recover_to = recover_to
         dist_sum.reset_mock()
-        ft.FaultTolerantTrainer.train_step(trainer, iter([microbatch]))
+        commit = trainer.train_step(iter([microbatch]))
+        if metrics_processor.reset.call_count > len(resets):
+            resets.append(attempt)
+        if metrics_processor.log_async.call_count > len(end_to_end_divisors):
+            end_to_end_divisors.append(metrics_processor._pending.num_commits)
+        assert (commit is not None) == votes[attempt]
+        if commit is not None:
+            assert commit.step == engine.num_completed_steps
         reduced.append(any(c.args[2:] == (ft_pg,) for c in dist_sum.call_args_list))
     log_async = metrics_processor.log_async
     log_async.end_to_end_divisors = end_to_end_divisors
@@ -682,6 +748,7 @@ def _learning_rates(num_steps):
     "votes, recover_attempt, recover_to, source_step_offset, loaded_step, "
     "logged_step, end_to_end_divisors, resets",
     [
+        ([False, False, True], 0, None, 0, None, 1, [1], [0]),
         # Forward: steps 1 to 3 are committed (step 1 logged), the fourth
         # attempt heals to step 10, a log step, and the vote fails: it is not
         # logged. Steps 11 to 20 (a log step) are committed. The window since
@@ -693,8 +760,7 @@ def _learning_rates(num_steps):
         # and the vote fails, then it commits step 20, a log step.
         ([False, True], 0, 9, 10, 25, 20, [1], [0]),
         # Backward by one, from the checkpoint of step 30, a log step, to the
-        # live step 29: without the shift, the time since the last log would be
-        # divided by zero steps at step 30.
+        # live step 29. The next commit still counts even at the same global step.
         ([False, True], 0, 19, 10, 30, 30, [1], [0]),
         # No recovery: the first attempt after log step 10 is voted out and
         # retried. The retry continues the window that the failed attempt
@@ -711,7 +777,13 @@ def _learning_rates(num_steps):
             [0, 1, 10],
         ),
     ],
-    ids=["heal-forward", "heal-backward", "heal-backward-to-log-step", "retry"],
+    ids=[
+        "initial-retries",
+        "heal-forward",
+        "heal-backward",
+        "heal-backward-to-log-step",
+        "retry",
+    ],
 )
 def test_ft_voted_out_attempt_keeps_the_metrics_window(
     monkeypatch,
@@ -747,6 +819,7 @@ def test_ft_voted_out_attempt_keeps_the_metrics_window(
     )
     assert log.end_to_end_divisors == end_to_end_divisors
     assert log.resets == resets
+    assert log.call_args.kwargs["num_flops"] == 400 * (len(votes) - resets[-1])
 
 
 @pytest.mark.parametrize(
@@ -800,13 +873,18 @@ def test_ft_engine_advances_the_step_and_learning_rate_only_on_commit(
     engine.ft_manager = SimpleNamespace(
         enabled=True, use_async_quorum=True, manager=manager
     )
+
+    def run_update(loss):
+        optimizers.step_with_quorum()
+        return torch.tensor(1.5)
+
     engine.optim = SimpleNamespace(
         optimizers=optimizers,
         lr_schedulers=lr_schedulers,
-        ema=None,
+        ema=Mock(),
         _quorum_manager=manager,
         _is_first_step_call=False,
-        _run_update=lambda loss: optimizers.step(),
+        _run_update=run_update,
     )
     engine.optim.step = partial(TorchFTOptim.step, engine.optim)
     engine.loss = torch.tensor(1.0)
@@ -820,14 +898,20 @@ def test_ft_engine_advances_the_step_and_learning_rate_only_on_commit(
     for recover_to, vote, committed_step in attempts:
         manager.recover_to = recover_to
         optimizers.zero_grad()
-        engine.optim_step()
+        engine.optim.ema.step.reset_mock()
+        commit = engine.optim_step()
+        if vote:
+            assert commit == StepCommit(committed_step, torch.tensor(1.5))
+            engine.optim.ema.step.assert_called_once_with(committed_step)
+        else:
+            assert commit is None
+            engine.optim.ema.step.assert_not_called()
         assert engine.num_completed_steps == committed_step
         assert engine.state_dict()["step"] == committed_step
         assert lr_schedulers.state_dict() == {"last_epoch": committed_step}
         assert optimizers.optimizers[0].param_groups[0]["lr"] == pytest.approx(
             learning_rates[committed_step]
         )
-    assert engine.step_committed is vote
 
 
 @pytest.mark.parametrize(
@@ -851,51 +935,66 @@ def test_ft_trainer_checkpoints_only_committed_steps(
     the step moved), and the process group timeouts drop to the training
     value once, after the first committed attempt of the process, which is
     not step 1 after a recovery or a resume."""
-    engine = SimpleNamespace(
-        num_completed_steps=start_step,
-        load_checkpoint=Mock(),
-        save_checkpoint=Mock(),
-        ft_manager=SimpleNamespace(enabled=True, replica_id=0),
-        model_parts=[torch.nn.Linear(1, 1)],
-        model_config=SimpleNamespace(),
-        model_cls=None,
-        optim=SimpleNamespace(optimizers=None),
-        parallelism_context=None,
-    )
+    trainer = object.__new__(ft.FaultTolerantTrainer)
+    engine = trainer.engine = object.__new__(ft.FaultTolerantTrainingEngine)
+    engine.num_completed_steps = start_step
+    events = MagicMock()
+    engine.load_checkpoint = events.load
+    engine.save_checkpoint = Mock()
+    engine.ft_manager = SimpleNamespace(enabled=True, replica_id=1)
+    engine.fault_tolerance = None
+    engine.model_parts = [torch.nn.Linear(1, 1)]
+    engine.model_cls = torch.nn.Linear
+    engine.model_config = SimpleNamespace()
+    engine.optim = SimpleNamespace(optimizers=None)
+    engine.parallelism_context = None
+    engine.output_dir = ""
+    engine.log_subfolder = "replica_1"
     attempts_iter = iter(attempts)
 
     def train_step(data_iterator):
-        engine.step_committed, moved = next(attempts_iter)
+        committed, moved = next(attempts_iter)
         engine.num_completed_steps += moved
+        if committed:
+            return StepCommit(engine.num_completed_steps, torch.tensor(1.0))
+        return None
 
-    trainer = Mock(
-        spec=ft.FaultTolerantTrainer,
-        engine=engine,
-        config=SimpleNamespace(
-            profiler=SimpleNamespace(build=lambda **kwargs: MagicMock()),
-            dump_folder="",
-            fault_tolerance=None,
-            validator=None,
-            training=SimpleNamespace(steps=num_steps),
-            comm=SimpleNamespace(train_timeout_seconds=1),
-        ),
-        dataloader=[],
-        metrics_processor=Mock(),
-        train_step=Mock(side_effect=train_step),
+    trainer.config = engine.config = SimpleNamespace(
+        profiler=Mock(build=Mock(return_value=events.profiler)),
+        validator=Validator.Config(steps=1),
+        training=SimpleNamespace(steps=num_steps),
+        comm=SimpleNamespace(train_timeout_seconds=1),
     )
-    trainer.should_continue_training = (
-        lambda: ft.FaultTolerantTrainer.should_continue_training(trainer)
-    )
+    trainer.validator = Mock()
+    trainer.dataloader = []
+    trainer.metrics_processor = Mock()
+    trainer.train_step = Mock(side_effect=train_step)
     monkeypatch.setattr(
-        ft, "maybe_semi_sync_training", lambda *args, **kwargs: nullcontext()
+        ft, "maybe_semi_sync_training", Mock(return_value=events.semi_sync)
     )
     set_pg_timeouts = Mock()
     monkeypatch.setattr(ft.dist_utils, "set_pg_timeouts", set_pg_timeouts)
     monkeypatch.setattr(torch.distributed, "get_rank", lambda: 1)
 
-    ft.FaultTolerantTrainer.train(trainer)
+    trainer.train()
 
     assert trainer.train_step.call_count == len(attempts)
+    engine.config.profiler.build.assert_called_once_with(
+        global_step=start_step, base_folder="", leaf_folder="replica_1"
+    )
+    assert events.mock_calls == [
+        call.load(),
+        call.profiler.__enter__(),
+        call.semi_sync.__enter__(),
+        call.profiler.step(),
+        call.profiler.step(),
+        call.semi_sync.__exit__(None, None, None),
+        call.profiler.__exit__(None, None, None),
+    ]
+    assert trainer.validator.validate.call_args_list == [
+        call(engine.model_parts, num_steps - 1),
+        call(engine.model_parts, num_steps),
+    ]
     assert engine.save_checkpoint.call_args_list == [
         call(last_step=False),
         call(last_step=True),
@@ -923,11 +1022,10 @@ def test_ft_engine_installs_all_reduce_hook_after_model_initialization() -> None
 
 
 @pytest.mark.parametrize("committed", [True, False])
-def test_ft_optim_steps_the_lr_schedule_and_ema_only_on_commit(committed) -> None:
-    """A step TorchFT votes out runs again, so TorchFTOptim.step leaves the LR
-    schedule and the EMA for its retry."""
+def test_ft_optim_steps_the_lr_schedule_only_on_commit(committed) -> None:
+    """The optimizer owns the LR schedule. The engine applies EMA after recovery."""
     optim = SimpleNamespace(
-        optimizers=SimpleNamespace(step_committed=committed),
+        optimizers=Mock(spec=TorchFTOptimizersContainer, step_committed=committed),
         lr_schedulers=Mock(),
         ema=Mock(),
         _quorum_manager=Mock(),
@@ -937,4 +1035,4 @@ def test_ft_optim_steps_the_lr_schedule_and_ema_only_on_commit(committed) -> Non
     grad_norm = TorchFTOptim.step(optim, torch.tensor(2.0), current_step=7)
     assert grad_norm == 1.5
     assert optim.lr_schedulers.step.call_count == int(committed)
-    assert optim.ema.step.call_args_list == ([call(7)] if committed else [])
+    optim.ema.step.assert_not_called()

@@ -24,7 +24,7 @@ from torchtitan.rl.transport.rdma_microbatch import (
     RDMAMicrobatch,
     RDMAMicrobatchPrefetcher,
 )
-from torchtitan.training_engine import ForwardBackwardResult, TrainingEngine
+from torchtitan.training_engine import ForwardBackwardResult, StepCommit, TrainingEngine
 
 
 def test_mirrored_state_uses_a_fixed_opaque_template() -> None:
@@ -475,6 +475,17 @@ def test_forward_backward_without_last_pipeline_stage_returns_no_metrics() -> No
     asyncio.run(run())
 
 
+def test_rejected_step_does_not_publish_policy() -> None:
+    trainer = object.__new__(Trainer)
+    trainer.engine = MagicMock()
+    trainer.engine.optim_step.return_value = None
+    trainer._push_model_state_dict_stream = MagicMock()
+    with pytest.raises(RuntimeError, match="committed optimizer update"):
+        asyncio.run(trainer.optim_step(resume_state={}))
+    trainer._push_model_state_dict_stream.wait_stream.assert_not_called()
+    trainer.engine.save_checkpoint.assert_not_called()
+
+
 def test_optim_step_advances_profiler_and_reports_aux_loss_metrics() -> None:
     async def run() -> None:
         trainer = object.__new__(Trainer)
@@ -511,14 +522,16 @@ def test_optim_step_advances_profiler_and_reports_aux_loss_metrics() -> None:
             has_quantization=False,
             device=torch.device("cpu"),
             device_memory_monitor=device_memory_monitor,
-            optim_step=MagicMock(return_value=torch.tensor(2.0)),
+            optim_step=MagicMock(),
             save_checkpoint=MagicMock(),
             step_profiler=MagicMock(),
         )
-        engine.optim_step.side_effect = lambda: (
-            setattr(engine, "num_completed_steps", engine.num_completed_steps + 1),
-            torch.tensor(2.0),
-        )[1]
+
+        def optim_step():
+            engine.num_completed_steps += 1
+            return StepCommit(engine.num_completed_steps, torch.tensor(2.0))
+
+        engine.optim_step.side_effect = optim_step
         trainer.engine = engine
         trainer._resume_state = MirroredState()
         trainer.gpu_peak_flops = 1000

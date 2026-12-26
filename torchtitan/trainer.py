@@ -37,7 +37,7 @@ from torchtitan.models.common.aux_loss import collect_aux_loss_metrics
 from torchtitan.models.common.multimodal import MultimodalModel
 from torchtitan.observability import structured_logger as sl
 from torchtitan.observability.metrics import ensure_pp_loss_visible, MetricsProcessor
-from torchtitan.training_engine import TrainingEngine
+from torchtitan.training_engine import ForwardBackwardResult, StepCommit, TrainingEngine
 
 
 logger = logging.getLogger(__name__)
@@ -71,7 +71,7 @@ class Trainer(Configurable):
         metrics: MetricsProcessor.Config = field(
             default_factory=MetricsProcessor.Config
         )
-        tokenizer: BaseTokenizer.Config = field(
+        tokenizer: BaseTokenizer.Config | None = field(
             default_factory=HuggingFaceTokenizer.Config
         )
         vision_processor: VisionProcessor.Config | None = None
@@ -142,11 +142,13 @@ class Trainer(Configurable):
     engine: TrainingEngine
     engine_cls: type[TrainingEngine] = TrainingEngine
 
-    tokenizer: BaseTokenizer
+    tokenizer: BaseTokenizer | None
     vision_processor: VisionProcessor | None
     dataloader: BaseDataLoader
     validator: BaseValidator
     metrics_processor: MetricsProcessor
+    # Additional replicas outside the loss mesh, each with its own token count.
+    metrics_pg: torch.distributed.ProcessGroup | None = None
     gradient_accumulation_steps: int
     num_pp_microbatches: int
 
@@ -170,49 +172,41 @@ class Trainer(Configurable):
         # Logging needs to happen after distributed initialized
         config.maybe_log()
 
-        if parallelism_context.dp_enabled:
-            dp_mesh = parallelism_context.get_mesh("dp")
-            dp_degree, dp_rank = dp_mesh.size(), dp_mesh.get_local_rank()
-            dp_ranks = torch.distributed.get_process_group_ranks(dp_mesh.get_group())
-        else:
-            dp_degree, dp_rank, dp_ranks = 1, 0, None
+        dp_degree, dp_rank, dp_ranks = self._get_dp_info()
+        self.num_pp_microbatches = (
+            config.parallelism.num_pp_microbatches
+            if parallelism_context.pp_enabled
+            else 1
+        )
+        num_tokens_per_microbatch = (
+            config.training.num_tokens_per_microbatch_per_dp_rank
+        )
+        num_tokens_per_dp_rank = num_tokens_per_microbatch * self.num_pp_microbatches
+        num_tokens_per_iteration = num_tokens_per_dp_rank * dp_degree
+        self.gradient_accumulation_steps = self._get_gradient_accumulation_steps(
+            num_tokens_per_iteration
+        )
+        num_tokens_per_train_step = (
+            num_tokens_per_iteration * self.gradient_accumulation_steps
+        )
 
         # metrics logging
         self.metrics_processor = config.metrics.build(
             parallelism_context=parallelism_context,
             device_memory_monitor=engine.device_memory_monitor,
             dump_folder=config.dump_folder,
+            leaf_folder=engine.log_subfolder,
             pp_schedule=config.parallelism.pipeline_parallel_schedule,
             config_dict=config.to_dict(),
             has_quantization=engine.has_quantization,
         )
-        self._local_num_flops_since_last_log = 0
         color = self.metrics_processor.color
 
-        self.num_pp_microbatches = (
-            config.parallelism.num_pp_microbatches
-            if parallelism_context.pp_enabled
-            else 1
+        self.tokenizer = (
+            config.tokenizer.build(tokenizer_path=config.hf_assets_path)
+            if config.tokenizer is not None
+            else None
         )
-        num_tokens_per_dp_rank = (
-            config.training.num_tokens_per_microbatch_per_dp_rank
-            * self.num_pp_microbatches
-        )
-        num_tokens_per_train_step = config.training.num_tokens_per_train_step
-        if num_tokens_per_train_step < 0:
-            num_tokens_per_train_step = num_tokens_per_dp_rank * dp_degree
-        if num_tokens_per_train_step % (num_tokens_per_dp_rank * dp_degree) != 0:
-            raise ValueError(
-                "training.num_tokens_per_train_step "
-                f"({num_tokens_per_train_step}) must be divisible by the number "
-                "of tokens processed globally in one gradient accumulation "
-                f"iteration ({num_tokens_per_dp_rank * dp_degree})."
-            )
-        self.gradient_accumulation_steps = num_tokens_per_train_step // (
-            num_tokens_per_dp_rank * dp_degree
-        )
-
-        self.tokenizer = config.tokenizer.build(tokenizer_path=config.hf_assets_path)
         self.vision_processor = (
             config.vision_processor.build()
             if config.vision_processor is not None
@@ -221,9 +215,6 @@ class Trainer(Configurable):
         self.build_mrope_positions = (
             isinstance(config.model, MultimodalModel.Config)
             and config.model.uses_mrope_positions
-        )
-        num_tokens_per_microbatch = (
-            config.training.num_tokens_per_microbatch_per_dp_rank
         )
         self.dataloader = config.dataloader.build(
             dp_world_size=dp_degree,
@@ -281,7 +272,7 @@ class Trainer(Configurable):
             )
 
             self.validator = config.validator.build(
-                accelerator_graph_enabled=engine._forward_backward_accelerator_graph_enabled,
+                accelerator_graph_enabled=self._validation_accelerator_graph_enabled,
                 cuda_graph_annotation_config=config.profiler.maybe_cuda_graph_annotation_config(),
                 parallelism=config.parallelism,
                 dp_world_size=dp_degree,
@@ -308,6 +299,32 @@ class Trainer(Configurable):
             f"total steps {config.training.steps} "
             f"(warmup {config.optim.lr_scheduler.warmup_steps})"
         )
+
+    def _get_dp_info(self) -> tuple[int, int, list[int] | None]:
+        """Return the data shard count, shard index, and ranks for data balancing."""
+        context = self.engine.parallelism_context
+        if not context.dp_enabled:
+            return 1, 0, None
+        mesh = context.get_mesh("dp")
+        ranks = torch.distributed.get_process_group_ranks(mesh.get_group())
+        return mesh.size(), mesh.get_local_rank(), ranks
+
+    def _get_gradient_accumulation_steps(self, num_tokens_per_iteration: int) -> int:
+        num_tokens_per_step = self.config.training.num_tokens_per_train_step
+        if num_tokens_per_step < 0:
+            return 1
+        if num_tokens_per_step % num_tokens_per_iteration != 0:
+            raise ValueError(
+                "training.num_tokens_per_train_step "
+                f"({num_tokens_per_step}) must be divisible by the number "
+                "of tokens processed globally in one gradient accumulation "
+                f"iteration ({num_tokens_per_iteration})."
+            )
+        return num_tokens_per_step // num_tokens_per_iteration
+
+    @property
+    def _validation_accelerator_graph_enabled(self) -> bool:
+        return self.engine._forward_backward_accelerator_graph_enabled
 
     def microbatch_generator(
         self, data_iterable: Iterable[TrainingMicrobatch]
@@ -339,20 +356,11 @@ class Trainer(Configurable):
             # Tensors stay on CPU; moved to GPU per-microbatch during training
             yield microbatch
 
-    def train_step(self, data_iterator: Iterator[TrainingMicrobatch]):
+    def _forward_backward(
+        self, data_iterator: Iterator[TrainingMicrobatch]
+    ) -> tuple[ForwardBackwardResult, torch.Tensor, torch.Tensor]:
+        """Run one attempt and return its result and local/global main loss counts."""
         engine = self.engine
-        current_step = engine.num_completed_steps + 1
-        should_log = self.metrics_processor.should_log(current_step)
-        # Start a new metrics window on the first step after loading and right
-        # after the last log or validation, so it leaves out a checkpoint saved
-        # or a validation run at that step. should_log() above initializes
-        # step_last_log on the first step, so keep this check after it.
-        if self.metrics_processor.step_last_log == engine.num_completed_steps:
-            self.metrics_processor.reset()
-            self._local_num_flops_since_last_log = 0
-
-        # Keep these variables local to shorten the code as these are
-        # the major variables that are used in the training loop.
         parallelism_context = engine.parallelism_context
         # All groups form one optimizer step. Each microbatch group forms one
         # complete PP step, or one local forward/backward when PP is disabled.
@@ -414,20 +422,47 @@ class Trainer(Configurable):
             if global_loss_token_counts.ndim == 0
             else global_loss_token_counts[0]
         )
+        return (
+            forward_backward_result,
+            local_main_loss_token_count,
+            global_main_loss_token_count,
+        )
 
-        # Capture the learning rates used by this optimizer update before the
-        # scheduler advances in engine.optim_step().
-        lr_metrics = engine.optim.lr_schedulers.get_metrics() if should_log else {}
-        grad_norm = engine.optim_step()
-        self._local_num_flops_since_last_log += forward_backward_result.num_flops
+    def _optim_step_with_lr(self) -> tuple[StepCommit | None, dict[str, float]]:
+        # Snapshot the learning rates before the scheduler advances.
+        engine = self.engine
+        lr_metrics = (
+            engine.optim.lr_schedulers.get_metrics()
+            if self.metrics_processor.should_log(engine.num_completed_steps + 1)
+            else {}
+        )
+        return engine.optim_step(), lr_metrics
 
-        # log metrics
-        if not should_log:
-            return
+    def train_step(
+        self, data_iterator: Iterator[TrainingMicrobatch]
+    ) -> StepCommit | None:
+        """Run one attempt and report only committed updates."""
+        metrics = self.metrics_processor
+        metrics.start_training_step()
+        (
+            forward_backward_result,
+            local_main_loss_token_count,
+            global_main_loss_token_count,
+        ) = self._forward_backward(data_iterator)
+        commit, lr_metrics = self._optim_step_with_lr()
 
+        # Count the work of every attempt, but only locally committed updates.
+        metrics.num_flops_since_last_log += forward_backward_result.num_flops
+        if commit is None:
+            return None
+        metrics.num_commits_since_last_log += 1
+        if not metrics.should_log(commit.step):
+            return commit
+
+        engine = self.engine
         accumulated_loss = forward_backward_result.loss
-        mean_num_flops = self._local_num_flops_since_last_log
-
+        mean_num_flops = metrics.num_flops_since_last_log
+        parallelism_context = engine.parallelism_context
         with sl.log_trace_span("collect_dist_metrics"):
             # Combine loss metrics over microbatches and loss-mesh ranks; under PP,
             # ranks without the last stage have none.
@@ -467,24 +502,30 @@ class Trainer(Configurable):
                     * global_main_loss_token_count
                     / local_main_loss_token_count
                 )
-                global_avg_loss, global_max_loss, global_ntokens_seen = (
-                    dist_utils.dist_sum_tensor(accumulated_loss, loss_mesh),
-                    dist_utils.dist_max_tensor(
-                        dp_local_avg_loss, parallelism_context.get_optional_mesh("dp")
-                    ),
-                    dist_utils.dist_sum_tensor(
-                        torch.tensor(engine.ntokens_seen, dtype=torch.int64).to(
-                            engine.device, non_blocking=True
-                        ),
-                        loss_mesh,
-                    ),
+                dp_mesh = parallelism_context.get_optional_mesh("dp")
+                global_avg_loss = dist_utils.dist_sum_tensor(
+                    accumulated_loss, loss_mesh, self.metrics_pg
                 )
-                if parallelism_context.dp_enabled:
+                if self.metrics_pg is not None:
+                    # Each replica normalizes loss by its own valid token count.
+                    global_avg_loss /= self.metrics_pg.size()
+                global_max_loss = dist_utils.dist_max_tensor(
+                    dp_local_avg_loss, dp_mesh, self.metrics_pg
+                )
+                global_ntokens_seen = dist_utils.dist_sum_tensor(
+                    torch.tensor(engine.ntokens_seen, dtype=torch.int64).to(
+                        engine.device, non_blocking=True
+                    ),
+                    loss_mesh,
+                    self.metrics_pg,
+                )
+                if dp_mesh is not None or self.metrics_pg is not None:
                     mean_num_flops = dist_utils.dist_mean_tensor(
                         torch.tensor(mean_num_flops, dtype=torch.float64).to(
                             engine.device, non_blocking=True
                         ),
-                        parallelism_context.get_mesh("dp"),
+                        dp_mesh,
+                        self.metrics_pg,
                     )
             else:
                 global_avg_loss = global_max_loss = accumulated_loss
@@ -496,69 +537,29 @@ class Trainer(Configurable):
             **collect_aux_loss_metrics(parallelism_context),
             **loss_metrics,
         }
-        self.metrics_processor.log_async(
-            engine.num_completed_steps,
+        metrics.log_async(
+            commit.step,
             global_avg_loss,
             global_max_loss,
-            grad_norm,
+            commit.grad_norm,
             extra_metrics=extra_metrics,
             num_flops=mean_num_flops,
             trace_scalars={"global_valid_tokens": global_main_loss_token_count},
         )
+        return commit
 
     def train(self):
-        config = self.config
         engine = self.engine
 
         sl.log_trace_instant("training_start")
 
         engine.load_checkpoint()
 
-        # Capture loaded step for relative_step calculation.
-        # After checkpoint load, this is the restored number of completed updates.
-        loaded_step = engine.num_completed_steps
-
         logger.info(f"Training starts at step {engine.num_completed_steps + 1}")
 
         engine.start_profiler()
         try:
-            data_iterator = self.microbatch_generator(self.dataloader)
-            while self.should_continue_training():
-                current_step = engine.num_completed_steps + 1
-                sl.set_step(current_step, relative_step=current_step - loaded_step)
-
-                with sl.log_trace_span("step"):
-                    try:
-                        self.train_step(data_iterator)
-                    except DataloaderExhaustedError:
-                        logger.warning("Ran out of data; last step was canceled.")
-                        break
-
-                    engine.save_checkpoint(
-                        last_step=(engine.num_completed_steps == config.training.steps)
-                    )
-
-                    if config.validator is not None and self.validator.should_validate(
-                        engine.num_completed_steps
-                    ):
-                        self.metrics_processor.flush()
-                        self.validator.validate(
-                            engine.model_parts, engine.num_completed_steps
-                        )
-
-                    engine.step_profiler()
-
-                    # Reduce timeout after the first train step of THIS process
-                    # (assuming lazy init and compilation are finished). Use the
-                    # relative step so this fires on resumed runs too.
-                    if engine.num_completed_steps - loaded_step == 1:
-                        dist_utils.set_pg_timeouts(
-                            timeout=timedelta(
-                                seconds=config.comm.train_timeout_seconds
-                            ),
-                            parallelism_context=engine.parallelism_context,
-                        )
-            self.metrics_processor.flush()
+            self._train_loop()
         except BaseException as e:
             # Pass the failure so an OOM writes the exit memory snapshot. The
             # entry point also calls close() for checkpoint and graph cleanup;
@@ -574,6 +575,43 @@ class Trainer(Configurable):
             time.sleep(2)
 
         logger.info("Training completed")
+
+    def _train_loop(self) -> None:
+        config = self.config
+        engine = self.engine
+        data_iterator = self.microbatch_generator(self.dataloader)
+        # Recovery can move the global step in either direction.
+        num_commits = 0
+        while self.should_continue_training():
+            sl.set_step(engine.num_completed_steps + 1, relative_step=num_commits + 1)
+
+            with sl.log_trace_span("step"):
+                try:
+                    commit = self.train_step(data_iterator)
+                except DataloaderExhaustedError:
+                    logger.warning("Ran out of data; last step was canceled.")
+                    break
+                if commit is None:
+                    continue
+
+                engine.save_checkpoint(last_step=commit.step == config.training.steps)
+
+                if config.validator is not None and self.validator.should_validate(
+                    commit.step
+                ):
+                    self.metrics_processor.flush()
+                    self.validator.validate(engine.model_parts, commit.step)
+
+                engine.step_profiler()
+
+                # Shorten the timeout after the first update in this process.
+                num_commits += 1
+                if num_commits == 1:
+                    dist_utils.set_pg_timeouts(
+                        timeout=timedelta(seconds=config.comm.train_timeout_seconds),
+                        parallelism_context=engine.parallelism_context,
+                    )
+        self.metrics_processor.flush()
 
     def should_continue_training(self) -> bool:
         return self.engine.num_completed_steps < self.config.training.steps

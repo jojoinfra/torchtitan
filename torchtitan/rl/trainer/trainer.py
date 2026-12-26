@@ -382,7 +382,9 @@ class Trainer(Configurable):
         # scheduler advances in engine.optim_step().
         lr_metrics = engine.optim.lr_schedulers.get_metrics()
 
-        grad_norm = engine.optim_step()
+        commit = engine.optim_step()
+        if commit is None:
+            raise RuntimeError("RL training requires a committed optimizer update")
         self._mark_model_state_dict_ready_for_push()
         self._resume_state.value = resume_state
 
@@ -417,7 +419,7 @@ class Trainer(Configurable):
         return OptimizerStepOutput(
             policy_version=self.policy_version,
             metrics={
-                "trainer/grad_norm/mean": float(grad_norm.item()),
+                "trainer/grad_norm/mean": float(commit.grad_norm.item()),
                 **{f"trainer/{key}": value for key, value in lr_metrics.items()},
                 "trainer/policy_version": float(self.policy_version),
                 "trainer/tokens_per_second": performance["tokens_per_second"],

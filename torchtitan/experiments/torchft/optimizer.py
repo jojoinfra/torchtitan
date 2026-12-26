@@ -17,6 +17,7 @@ from torchtitan.components.optim.utils import (
     get_flat_optim_state_dict,
     init_optim_state,
 )
+from torchtitan.models.common.forward_stats import discard_forward_stats
 from torchtitan.tools.utils import device_module, device_type
 
 if TYPE_CHECKING:
@@ -118,18 +119,16 @@ class TorchFTOptimizersContainer(OptimizersContainer):
         super().load_state_dict(state_dict)
         self.init_cache_state_dict()
 
-    def step(self, closure: Callable[[], float] | None = None) -> float | None:
-        assert closure is None, "OptimizersContainer does not support closures"
-        if self._quorum_manager is not None:
-            # should_commit() votes, so it is called once per step.
-            self.step_committed = self._quorum_manager.should_commit()
-        if not self.step_committed:
-            return None
-        self.step_lr = self.optimizers[0].param_groups[0]["lr"]
-        # Call inner optimizers directly to avoid re-entering container hooks.
-        for optimizer in self.optimizers:
-            optimizer.step()
-        return None
+    def step_with_quorum(self) -> None:
+        """Vote before entering step(), whose pre-hooks can mutate the model."""
+        assert self._quorum_manager is not None
+        self.step_committed = self._quorum_manager.should_commit()
+        if self.step_committed:
+            self.step_lr = self.optimizers[0].param_groups[0]["lr"]
+            self.step()
+            return
+
+        discard_forward_stats(self.model_parts)
 
     def zero_grad(self, set_to_none: bool = True) -> None:
         if self._quorum_manager is not None:
@@ -164,8 +163,7 @@ class TorchFTOptim(Optim):
         )
 
     def step(self, loss: torch.Tensor, *, current_step: int) -> torch.Tensor:
-        """Optim.step, except that a step TorchFT votes out leaves the LR
-        schedule and the EMA as they are, for its retry."""
+        """Advance LR on commit. The engine applies EMA at the recovered step."""
         if self._quorum_manager is None:
             return super().step(loss, current_step=current_step)
         # Matches Optim.step's first-step block.
@@ -181,13 +179,9 @@ class TorchFTOptim(Optim):
             device_module.empty_cache()
         self._is_first_step_call = False
         grad_norm = self._run_update(loss)
-        # A voted-out step runs again: its LR epoch, the param groups' LRs and
-        # the EMA stay as they are, or as a recovery in should_commit() or
-        # start_quorum() loaded them.
+        assert isinstance(self.optimizers, TorchFTOptimizersContainer)
         if self.optimizers.step_committed:
             self.lr_schedulers.step()
-            if self.ema is not None:
-                self.ema.step(current_step)
         return grad_norm
 
     def _update(self, loss: torch.Tensor) -> torch.Tensor:
@@ -237,6 +231,6 @@ class TorchFTOptim(Optim):
             self._quorum_manager.report_error(
                 RuntimeError("Loss or gradient norm is not finite.")
             )
-        # should_commit() in the container step returns False after report_error.
-        self.optimizers.step()
+        assert isinstance(self.optimizers, TorchFTOptimizersContainer)
+        self.optimizers.step_with_quorum()
         return grad_norm

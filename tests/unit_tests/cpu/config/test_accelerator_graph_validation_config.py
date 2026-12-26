@@ -19,7 +19,7 @@ from torchtitan.distributed.accelerator_graph import (
 from torchtitan.experiments.graph_trainer.graph_pp.runner import GraphRuntime
 from torchtitan.experiments.graph_trainer.trainer import GraphTrainingEngine
 from torchtitan.trainer import Trainer
-from torchtitan.training_engine import TrainingEngine
+from torchtitan.training_engine import StepCommit, TrainingEngine
 from torchtitan_recipes.tests.graph_trainer.muse_glimmer import (
     graph_trainer_muse_glimmer_debugmodel,
 )
@@ -252,6 +252,7 @@ def test_trainer_keeps_scheduled_eval_during_warmup(
     def train_step(*args):
         step_events.append("train")
         engine.num_completed_steps += 1
+        return StepCommit(engine.num_completed_steps, torch.tensor(1.0))
 
     trainer.train_step = train_step
     with (
